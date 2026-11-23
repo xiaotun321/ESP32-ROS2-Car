@@ -1,6 +1,6 @@
 # ESP32-S3 双轮 PWM 开环小车
 
-硬件为 ESP32-S3、TB6612FNG、两台 MG310 电机和前方万向支撑轮。沿用原理图引脚；不使用 IMU、PID 或自平衡。支持 ROS 2 Jazzy 通过 USB 串口 micro-ROS 下发运动指令，以及本地串口 PWM 调试。电机保持开环，编码器仅显示计数和实测转速，不调整输出，也不因编码器无信号而停止。
+硬件为 ESP32-S3、TB6612FNG、两台 MG310 电机和前方万向支撑轮。沿用原理图引脚；MPU6050 仅发布原始测量，不使用 PID 或自平衡。支持 ROS 2 Jazzy 通过 USB 串口 micro-ROS 下发运动指令，以及本地串口 PWM 调试。电机保持开环，编码器仅显示计数和实测转速，不调整输出，也不因编码器无信号而停止。
 
 用户提供的参数：轮径 48 mm、减速比 1:20、额定电压 7.4V、额定转速 400±13% RPM、额定电流 ≤500mA、堵转电流 ≤2A。车体尺寸 147.5×144 mm。开环控制不需要轮距。
 
@@ -75,7 +75,7 @@ ESP32-S3-DevKitC-1 有两个 USB 口，本工程各用一路，互不冲突：
 | `help` | 指令帮助 |
 | `version` | 显示固件版本和实际生效的电机方向配置 |
 
-保留实车右轮反向修正 `MOTOR_SIGN = {1, -1}`。重新上传后发送 `version`，应看到 `firmware=pwm-r4-usbserial-jazzy motor_sign=1,-1`；仅编译不会更新板上程序。若方向仍不对，分别发送 `pwm 80 0` 和 `pwm 0 80`，核对实际转动的是哪侧车轮以及方向。
+保留实车右轮反向修正 `MOTOR_SIGN = {1, -1}`。重新上传后发送 `version`，应看到 `firmware=pwm-r5-usbserial-imu-jazzy motor_sign=1,-1`；仅编译不会更新板上程序。若方向仍不对，分别发送 `pwm 80 0` 和 `pwm 0 80`，核对实际转动的是哪侧车轮以及方向。
 
 默认 PWM 上限 ±180（满量程 255），超限时左右同比例缩放。快捷键幅度可修改 `JOG_PWM`。串口不提供 `ticks`、`rpm`、`cmd_vel`、`zero` 指令；ROS `/cmd_vel` 话题另见下文。RPM 仅作为串口观测数据，没有发布里程计。PWM 数值不是转速，开环下负载和电池电压变化会使转速变化，两轮相同 PWM 也不保证走直线。
 
@@ -157,7 +157,7 @@ left_pwm  = linear.x * LINEAR_PWM_GAIN - angular.z * ANGULAR_PWM_GAIN
 right_pwm = linear.x * LINEAR_PWM_GAIN + angular.z * ANGULAR_PWM_GAIN
 ```
 
-默认 `linear.x=0.15` 对应 PWM 80/80，`angular.z=0.8` 对应 PWM -80/80。增益在 `robot_config.h` 中修改；这是开环映射，不是经过校准的车速或转速控制。没有 PID，没有 IMU，也不需要轮距。编码器仍只在串口显示。
+默认 `linear.x=0.15` 对应 PWM 80/80，`angular.z=0.8` 对应 PWM -80/80。增益在 `robot_config.h` 中修改；这是开环映射，不是经过校准的车速或转速控制。没有 PID，IMU 仅用于观测，不参与电机控制，也不需要轮距。编码器仍只在串口显示。
 
 USB 串口连接和 ROS executor 在独立 FreeRTOS 任务中执行；控制循环不等待 Agent。失去 Agent 时停止 ROS 驱动的运动，断线自动重连，重连不会重放旧指令。500 ms 收不到新指令仍会停车。串口和 ROS 都能控制，最新运动指令生效；串口试车前退出 ROS 遥控节点，避免周期性 ROS 指令覆盖手动操作。串口 `stop` 不是锁定急停。
 
@@ -173,3 +173,45 @@ Windows 端串口应出现 `ROS connected: /tb6612_base_node (USB serial agent)`
 > 提示：如果日志里反复出现 `ROS disconnected; waiting for agent`，说明会话内的 ping 没能按时拿到应答。串口上往返时间不到 1 ms，若仍发生，通常是 Agent 侧未运行或未打开串口，而不是链路问题。
 
 新增主机测试覆盖 Twist 映射、断线停车、丢弃过期命令、重连不自动恢复、非法浮点数以及键盘心跳/松键超时。运行 `python -m unittest discover -s test -p test_pi_teleop.py -v` 检查实际树莓派 Python 源码（用 ROS/终端桩，无需本机安装 ROS）。尚需在实际 Wi-Fi 网络上完成两端联调。
+
+## U7 MPU6050 /imu/data_raw
+
+原理图 U7：VCC=3.3V、GND 共地、SDA=GPIO10、SCL=GPIO11、INT=GPIO1。
+驱动轮询数据就绪状态，不使用 INT 中断。自动探测 0x68/0x69 并检查 WHO_AM_I。
+原图 ADD 未接出：确认模块自带 AD0 上/下拉，若没有需固定电平；SDA/SCL 的上拉应接 3.3V。
+
+`src/mpu6050.cpp` 使用 Arduino Wire，不增加第三方传感器库。
+配置为 ±2g、±250°/s、50 Hz 采样，目标约 50 Hz 发布（受串口/Agent 调度影响）。
+节点 `/tb6612_base_node` 发布 `/imu/data_raw`，类型 `sensor_msgs/msg/Imu`，
+QoS 为 Best Effort / Volatile / Keep Last 1，frame_id 为 `imu_link`。
+加速度单位 m/s²（包含重力）、角速度 rad/s；轴方向是传感器原生坐标，尚未标定零偏，
+也未建立到车体的 TF。无姿态融合，orientation_covariance[0]=-1；其余协方差为 0 表示未知。
+消息约定见 [ROS Imu 定义](https://github.com/ros2/common_interfaces/blob/jazzy/sensor_msgs/msg/Imu.msg)。
+
+时间戳使用 Agent 同步的 epoch 时间，同步失败每 5 秒重试，成功前不发布 IMU。
+传感器初始化/读取失败会暂停发布并每 2 秒重试；日志走 UART0，不混入 USB micro-ROS 数据。
+I2C 和 ROS 发布在 ROS 任务中运行，不改变电机控制和 500 ms 指令看门狗。
+
+本次必须重新编译并烧录 **ESP32 固件**；仅升级树莓派 1.ver 不会更新 ESP32。
+树莓派现有 serial Agent 可直接转发标准 Imu 消息，无需增加驱动进程。
+后台 Agent 已运行时不要再运行 carctl bringup 启动第二个 Agent。
+在树莓派新终端中验证：
+
+```bash
+source /opt/ros/jazzy/setup.bash
+export ROS_DOMAIN_ID=0
+ros2 topic echo /imu/data_raw --qos-reliability best_effort
+# 另一终端使用相同环境
+ros2 topic hz /imu/data_raw
+```
+
+静止时角速度接近 0，加速度向量模长接近 9.81 m/s²；转动模块时对应轴读数变化。
+无数据时先看 UART0 是否出现 `MPU6050 ready` 和 `ROS connected`；
+`MPU6050 unavailable` 检查供电/接线/AD0；`IMU waiting for Agent time sync` 检查 Agent 会话。
+
+主机驱动测试（I2C 桩，不替代实物验证）：
+
+```bash
+g++ -std=c++11 -Wall -Wextra -Werror -Itest/imu_host -Iinclude src/mpu6050.cpp test/imu_host/test_mpu6050.cpp -o /tmp/test_mpu6050
+/tmp/test_mpu6050
+```
