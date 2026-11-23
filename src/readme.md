@@ -75,7 +75,7 @@ ESP32-S3-DevKitC-1 有两个 USB 口，本工程各用一路，互不冲突：
 | `help` | 指令帮助 |
 | `version` | 显示固件版本和实际生效的电机方向配置 |
 
-保留实车右轮反向修正 `MOTOR_SIGN = {1, -1}`。重新上传后发送 `version`，应看到 `firmware=pwm-r5-usbserial-imu-jazzy motor_sign=1,-1`；仅编译不会更新板上程序。若方向仍不对，分别发送 `pwm 80 0` 和 `pwm 0 80`，核对实际转动的是哪侧车轮以及方向。
+保留实车右轮反向修正 `MOTOR_SIGN = {1, -1}`。重新上传后发送 `version`，应看到 `firmware=pwm-r6-usbserial-imu-cal-jazzy motor_sign=1,-1`；仅编译不会更新板上程序。若方向仍不对，分别发送 `pwm 80 0` 和 `pwm 0 80`，核对实际转动的是哪侧车轮以及方向。
 
 默认 PWM 上限 ±180（满量程 255），超限时左右同比例缩放。快捷键幅度可修改 `JOG_PWM`。串口不提供 `ticks`、`rpm`、`cmd_vel`、`zero` 指令；ROS `/cmd_vel` 话题另见下文。RPM 仅作为串口观测数据，没有发布里程计。PWM 数值不是转速，开环下负载和电池电压变化会使转速变化，两轮相同 PWM 也不保证走直线。
 
@@ -184,7 +184,7 @@ Windows 端串口应出现 `ROS connected: /tb6612_base_node (USB serial agent)`
 配置为 ±2g、±250°/s、50 Hz 采样，目标约 50 Hz 发布（受串口/Agent 调度影响）。
 节点 `/tb6612_base_node` 发布 `/imu/data_raw`，类型 `sensor_msgs/msg/Imu`，
 QoS 为 Best Effort / Volatile / Keep Last 1，frame_id 为 `imu_link`。
-加速度单位 m/s²（包含重力）、角速度 rad/s；轴方向是传感器原生坐标，尚未标定零偏，
+加速度单位 m/s²（包含重力）、角速度 rad/s；轴方向是传感器原生坐标，默认零偏为 0，可用下述手动标定命令校准，
 也未建立到车体的 TF。无姿态融合，orientation_covariance[0]=-1；其余协方差为 0 表示未知。
 消息约定见 [ROS Imu 定义](https://github.com/ros2/common_interfaces/blob/jazzy/sensor_msgs/msg/Imu.msg)。
 
@@ -214,4 +214,74 @@ ros2 topic hz /imu/data_raw
 ```bash
 g++ -std=c++11 -Wall -Wextra -Werror -Itest/imu_host -Iinclude src/mpu6050.cpp test/imu_host/test_mpu6050.cpp -o /tmp/test_mpu6050
 /tmp/test_mpu6050
+```
+
+### IMU 无数据诊断
+
+固件 `pwm-r5-usbserial-imu-diag1-jazzy` 在 Agent 已连接时，每 5 秒向 UART0
+打印 `IMU diag`。计数从启动开始累计，不因 Agent 重连清零：
+
+- `sensor=1`：传感器已初始化；`clock=1`：Agent 时间同步成功。
+- `samples`：成功读取的样本数；`not_ready`：轮询时尚无新数据的次数。
+- `read_errors`：I2C 读取错误次数。
+- `publish_ok`：本地 `rcl_publish` 成功次数，不能证明树莓派订阅者已经收到。
+- `publish_errors`：本地发布失败次数。
+
+比较连续两行：只有 `not_ready` 增长则检查传感器数据就绪；`samples` 增长但
+`clock=0` 则检查时间同步；`publish_ok` 增长而树莓派无输出，则继续检查 Agent
+转发与 DDS 数据传输。诊断仅增加日志，不发送运动指令。
+
+## 静止陀螺仪零偏标定（r6）
+
+本功能只校准角速度零偏，不校准加速度、不扣除重力、不计算姿态。
+重新编译并烧录 ESP32，`version` 应显示 `pwm-r6-usbserial-imu-cal-jazzy`。
+标定通过 **UART0 调试口、115200、每行换行** 下发，不要向原生 USB Agent 口发送文字。
+保持树莓派 Agent 连接，退出键盘/网页控制。把小车放在稳定台面上，先通电稳定片刻，
+整个采样期间不触碰、不转动小车。
+
+依次发送（等待前一条操作完成）：
+
+```text
+imu calibrate
+```
+
+程序立即关闭电机输出并锁定运动指令，等待 2 秒稳定，再采集约 10 秒数据。
+期间暂停 `/imu/data_raw` 发布，但 Agent 保持连接。成功日志：
+
+```text
+IMU calibration OK: saved; motors locked until clear
+IMU bias: saved=1 busy=0 samples=... rad/s=...,...,...
+```
+
+此时自动恢复 IMU 发布，发布的角速度 = 原始角速度 - 已保存零偏。
+零偏用 [ESP32 Preferences/NVS](https://docs.espressif.com/projects/arduino-esp32/en/latest/api/preferences.html)
+单个版本化记录保存，命名空间 `car-imu`、键 `gyro-v1`；重启加载，擦除 NVS 会丢失。
+**成功、失败或取消后电机都保持锁定**，检查完毕后单独发送 `clear` 解锁。
+`clear` 本身不会驱动电机，但解锁后新到的 ROS/串口运动指令可以驱动，因此先退出遥控发布程序。
+
+| UART 命令 | 用途 |
+| --- | --- |
+| `imu calibrate` | 启动静止标定，采样原始数据，不叠加旧零偏 |
+| `imu status` | 查看当前保存状态、忙状态、样本数及三轴零偏（rad/s） |
+| `imu cancel` | 放弃本次标定，保留旧零偏，保持运动锁定 |
+| `imu clear` | 将三轴零偏归零并保存，同时停车锁定；标定中拒绝此命令 |
+| `clear` | 标定结束后解除运动锁定及原有控制故障；标定中拒绝解锁 |
+
+晃动判断使用采样方差及幅值检查：角速度各轴标准差不超过 0.01 rad/s、
+加速度各轴标准差不超过 0.15 m/s²；原始角速度每轴绝对值不超过 0.2 rad/s，
+加速度模长在 8～12 m/s²。10 秒内至少 450 帧，帧间隔不超过 500 ms，
+整体超过 15 秒无结果则失败。读取错误、Agent 断连和存储失败也会保留旧零偏。
+这些检查不能排除所有缓慢匀速转动，不能代替人为保证车辆静止。
+
+标定后在树莓派查看 `/imu/data_raw`：静止三轴角速度应接近 0（仍会有噪声和温漂），
+加速度仍包含重力，当前约 10.15 m/s² 的模长不会被本功能修正。
+可重启 ESP32 后发送 `imu status`，确认加载的零偏与标定结果一致。
+
+验证命令（Linux 主机，不驱动实物）：
+
+```bash
+g++ -std=c++11 -Wall -Wextra -Werror -Itest/imu_host -Iinclude src/imu_calibration.cpp test/imu_host/test_calibration.cpp -o /tmp/test_calibration
+/tmp/test_calibration
+g++ -std=c++11 -Wall -Wextra -Werror -Itest/motor_cal_host -Iinclude test/motor_cal_host/test_motor_lock.cpp -o /tmp/test_motor_lock
+/tmp/test_motor_lock
 ```

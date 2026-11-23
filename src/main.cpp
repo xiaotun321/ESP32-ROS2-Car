@@ -5,6 +5,7 @@
 #include "robot_config.h"
 #include "motion_math.h"
 #include "ros_agent.h"
+#include "imu_calibration.h"
 
 #if !ARDUINO_USB_CDC_ON_BOOT
 #error "The native USB CDC (Serial) belongs to the micro-ROS serial agent; set ARDUINO_USB_CDC_ON_BOOT=1 and keep the console on Serial0 (UART0)."
@@ -46,6 +47,7 @@ int previousDirection[2] = {};
 const char *fault = nullptr;
 bool telemetry = false;
 bool rosOwnsMotion = false;
+bool imuMotionLocked = false;
 void drive(int wheel, int value) {
     value = constrain(value, -config::MAX_PWM, config::MAX_PWM);
     output[wheel] = value;
@@ -65,6 +67,7 @@ void stop() {
 }
 void trip(const char *reason) { stop(); fault = reason; Serial0.printf("FAULT %s\n", reason); }
 void setTarget(float left, float right, bool fromRos = false) {
+    if (imuMotionLocked || imuCalibrationBusy()) return;
     if (fault) { Serial0.println("ERR fault latched; inspect then clear"); return; }
     motion::limitPair(left, right, config::MAX_PWM);
     if (left == 0 && right == 0) { stop(); return; }
@@ -95,6 +98,7 @@ void version() {
 }
 void status() {
     version();
+    Serial0.printf("imu_motion_lock=%d calibrating=%d\n", int(imuMotionLocked), int(imuCalibrationBusy()));
     Serial0.printf("ros=%s owner=%s\n", rosAgentConnected() ? "connected" : "waiting",
                   mode == Mode::Stopped ? "none" : rosOwnsMotion ? "ros" : "serial");
     uint32_t counts[2]; readEncoders(counts);
@@ -113,6 +117,7 @@ void help() {
                    "w/s/a/d: forward/back/left/right at PWM 80; x or stop: stop\n"
                    "pwm LEFT RIGHT: signed duty [-180,180], open loop\n"
                    "version | status | stream 0/1 | clear | help\n"
+                   "imu calibrate | imu status | imu cancel | imu clear (gyro bias)\n"
                    "500 ms command watchdog; boot is stopped; clear does not restart.");
 }
 bool parseNumber(const char *token, float &result) {
@@ -127,12 +132,31 @@ void command(char *line) {
          s = strtok_r(nullptr, " \t", &context)) args[count++] = s;
     if (!count) return;
     const char *name = args[0];
+    if (count == 2 && !strcmp(name, "imu")) {
+        ImuAction action = ImuAction::None;
+        if (!strcmp(args[1], "calibrate")) action = ImuAction::Calibrate;
+        else if (!strcmp(args[1], "status")) action = ImuAction::Status;
+        else if (!strcmp(args[1], "cancel")) action = ImuAction::Cancel;
+        else if (!strcmp(args[1], "clear")) action = ImuAction::Clear;
+        if (action == ImuAction::Calibrate || action == ImuAction::Clear) {
+            stop();
+            imuMotionLocked = true;
+        }
+        Serial0.println(imuCalibrationRequest(action) ? "IMU command queued" : "ERR IMU command invalid/busy");
+        return;
+    }
     if (count == 1) {
         if (!strcmp(name, "stop") || !strcmp(name, "x")) { stop(); return; }
         if (!strcmp(name, "status")) { status(); return; }
         if (!strcmp(name, "version")) { version(); return; }
         if (!strcmp(name, "help")) { help(); return; }
-        if (!strcmp(name, "clear")) { stop(); fault = nullptr; Serial0.println("OK cleared"); return; }
+        if (!strcmp(name, "clear")) {
+            stop();
+            if (imuCalibrationBusy()) { Serial0.println("ERR calibration active; use imu cancel first"); return; }
+            fault = nullptr;
+            imuMotionLocked = false;
+            Serial0.println("OK cleared"); return;
+        }
 
         const float jog = config::JOG_PWM;
         if (!strcmp(name, "w")) { setTarget(jog, jog); return; }

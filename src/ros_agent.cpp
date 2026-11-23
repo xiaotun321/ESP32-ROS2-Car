@@ -8,6 +8,7 @@
 #include <geometry_msgs/msg/twist.h>
 #include <sensor_msgs/msg/imu.h>
 #include "mpu6050.h"
+#include "imu_calibration.h"
 #include "robot_config.h"
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
@@ -176,8 +177,19 @@ bool createEntities() {
 
 void serviceImu() {
     static bool sensorReady = false, triedSensor = false;
-    static uint32_t lastProbe = 0, lastSample = 0;
+    static uint32_t lastProbe = 0, lastSample = 0, lastReport = 0;
+    static uint32_t samples = 0, notReady = 0, readErrors = 0;
+    static uint32_t publishOk = 0, publishErrors = 0;
     const uint32_t now = millis();
+    if (now - lastReport >= 5000) {
+        // Cumulative counters. Publish success is local, not a subscriber ACK.
+        Serial0.printf("IMU diag: sensor=%d clock=%d samples=%lu not_ready=%lu read_errors=%lu publish_ok=%lu publish_errors=%lu\n",
+                       int(sensorReady), int(clockReady),
+                       (unsigned long)samples, (unsigned long)notReady,
+                       (unsigned long)readErrors, (unsigned long)publishOk,
+                       (unsigned long)publishErrors);
+        lastReport = now;
+    }
     if (!sensorReady) {
         if (triedSensor && now - lastProbe < 2000) return;
         lastProbe = now;
@@ -197,12 +209,23 @@ void serviceImu() {
     ImuSample sample{};
     const auto result = mpu6050::read(sample);
     if (result == mpu6050::ReadResult::Error) {
+        ++readErrors;
+        imuCalibrationAbort("I2C read failed");
         sensorReady = false;
         lastProbe = now;
         Serial0.println("MPU6050 read failed; publishing paused, retrying");
         return;
     }
-    if (result != mpu6050::ReadResult::Sample || !clockReady) return;
+    if (result == mpu6050::ReadResult::NotReady) {
+        ++notReady;
+        return;
+    }
+    ++samples;
+    const bool calibrating = imuCalibrationBusy();
+    imuCalibrationSample(sample);
+    if (calibrating) return; // Do not publish changing/uncalibrated data during calibration.
+    imuApplyBias(sample);
+    if (!clockReady) return;
     const int64_t stamp = rmw_uros_epoch_nanos();
     imu.header.stamp.sec = static_cast<int32_t>(stamp / 1000000000LL);
     imu.header.stamp.nanosec = static_cast<uint32_t>(stamp % 1000000000LL);
@@ -212,15 +235,21 @@ void serviceImu() {
     imu.angular_velocity.x = sample.angularVelocity[0];
     imu.angular_velocity.y = sample.angularVelocity[1];
     imu.angular_velocity.z = sample.angularVelocity[2];
-    if (rcl_publish(&imuPublisher, &imu, nullptr) != RCL_RET_OK) {
-        Serial0.println("IMU publish failed; reconnecting Agent");
+    const auto publishResult = rcl_publish(&imuPublisher, &imu, nullptr);
+    if (publishResult != RCL_RET_OK) {
+        ++publishErrors;
+        Serial0.printf("IMU publish failed: rc=%d; reconnecting Agent\n", int(publishResult));
         destroyEntities();
+    } else {
+        ++publishOk;
     }
 }
 
 void agentTask(void *) {
+    imuCalibrationBegin();
     uint32_t lastPing = millis();
     for (;;) {
+        imuCalibrationTick(connected.load());
         if (!connected.load()) {
             // The agent may not be running yet; the ping also creates the
             // session-less handshake the agent expects.
