@@ -341,3 +341,11 @@ g++ -std=c++11 -Wall -Wextra -Werror -Itest/motor_cal_host -Iinclude test/motor_
 ```
 
 通过本阶段实车验证后，下一步测量左右轮中心距，再接入 ROS 差速运动学及 IMU 转弯反馈。
+
+### r7a 编码器方向修正
+
+实车日志中正 PWM 80：左轮约 -187.50 RPM、右轮约 +207.69 RPM。
+因此编码器符号改为 `ENCODER_SIGN={-1,1}`，电机符号保持 `{1,-1}`。
+版本为 `speed-r7a-usbserial-imu-cal-jazzy`，`version` 同时输出 motor_sign 和 encoder_sign。
+烧录后仍须先逐轮确认正 PWM 对应物理向前和正 RPM，再执行闭环测试。
+这些空载转速读数不代表已验证每转计数或实际车速，前馈/PI 参数仍需实车调试。

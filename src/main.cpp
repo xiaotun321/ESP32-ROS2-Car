@@ -110,8 +110,9 @@ void readRos() {
     if (rosOwnsMotion) lastCommand = message.receivedMs;
 }
 void version() {
-    Serial0.printf("firmware=%s motor_sign=%d,%d\n", config::FIRMWARE_VERSION,
-                  config::MOTOR_SIGN[0], config::MOTOR_SIGN[1]);
+    Serial0.printf("firmware=%s motor_sign=%d,%d encoder_sign=%d,%d\n", config::FIRMWARE_VERSION,
+                  config::MOTOR_SIGN[0], config::MOTOR_SIGN[1],
+                  config::ENCODER_SIGN[0], config::ENCODER_SIGN[1]);
 }
 void status() {
     version();

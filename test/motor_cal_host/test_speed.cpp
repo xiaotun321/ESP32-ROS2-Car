@@ -7,6 +7,19 @@ void step(int leftTicks, int rightTicks) {
 }
 int main() {
     setup();
+    // Observed positive-drive electrical phase order differs between wheels.
+    const int phases[2][4] = {{2, 3, 1, 0}, {1, 3, 2, 0}};
+    for (int wheel = 0; wheel < 2; ++wheel) {
+        auto &encoder = encoders[wheel];
+        encoder.ticks = 0; encoder.state = 0;
+        for (int phase : phases[wheel]) {
+            pinValues[encoder.a] = (phase >> 1) & 1;
+            pinValues[encoder.b] = phase & 1;
+            encoderInterrupt(&encoder);
+        }
+        assert(encoder.ticks == 4);
+        encoder.ticks = 0;
+    }
     send("speed 30 0");
     assert(mode == Mode::Speed);
     pendingRos = true; readRos(); assert(mode == Mode::Speed && target[1] == 0);

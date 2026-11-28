@@ -2,15 +2,15 @@
 namespace config {
 constexpr int IMU_SDA = 10, IMU_SCL = 11; // U7; INT/GPIO1 is unused (polling).
 constexpr unsigned IMU_POLL_MS = 5;
-constexpr const char *FIRMWARE_VERSION = "speed-r7-usbserial-imu-cal-jazzy";
+constexpr const char *FIRMWARE_VERSION = "speed-r7a-usbserial-imu-cal-jazzy";
 // Schematic U8/channel A = left, U9/channel B = right (installation convention).
 constexpr int PWM[2] = {14, 17}, IN1[2] = {15, 18}, IN2[2] = {16, 21};
 constexpr int STBY = 47;
 constexpr int ENC_A[2] = {6, 12}, ENC_B[2] = {7, 13};
 // Right motor reversed: hardware test reported d=forward, w=right turn.
 constexpr int MOTOR_SIGN[2] = {1, -1};
-// Encoder polarity is independent; retain until measured on the actual wheels.
-constexpr int ENCODER_SIGN[2] = {1, 1};
+// Bench log: positive PWM produced negative left counts, positive right counts.
+constexpr int ENCODER_SIGN[2] = {-1, 1};
 // 13 A-channel periods per motor shaft turn, decoded on all four edges.
 // User specification: reduction 1:20; 260 periods = 1040 quadrature counts/output turn.
 constexpr float GEAR_RATIO = 20.0f;
