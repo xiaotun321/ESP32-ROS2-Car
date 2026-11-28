@@ -80,33 +80,34 @@ void setTarget(float left, float right, bool fromRos = false) {
     mode = Mode::Pwm; lastCommand = now;
     rosOwnsMotion = fromRos;
 }
-void setSpeed(float left, float right) {
+void setSpeed(float left, float right, bool fromRos = false) {
     if (imuMotionLocked || imuCalibrationBusy()) return;
     if (fault) { Serial0.println("ERR fault latched; inspect then clear"); return; }
-    if (fabsf(left) > 120 || fabsf(right) > 120) {
+    if (!isfinite(left) || !isfinite(right) ||
+        fabsf(left) > config::MAX_WHEEL_RPM || fabsf(right) > config::MAX_WHEEL_RPM) {
         stop(); Serial0.println("ERR speed limit +/-120 RPM"); return;
     }
     if (left == 0 && right == 0) { stop(); return; }
     if (mode != Mode::Speed) stop();
     target[0] = left; target[1] = right;
-    mode = Mode::Speed; lastCommand = millis(); rosOwnsMotion = false;
+    mode = Mode::Speed; lastCommand = millis(); rosOwnsMotion = fromRos;
 }
 
 void readRos() {
     if (rosOwnsMotion && !rosAgentConnected()) stop();
     RosCommand message;
     if (!rosAgentTakeCommand(message)) return;
-    if (mode == Mode::Speed) return; // UART commissioning owns motion until stop/timeout.
+    if (mode == Mode::Speed && !rosOwnsMotion) return; // UART speed test owns motion until stop/timeout.
     if (!rosAgentConnected() || millis() - message.receivedMs >= config::COMMAND_TIMEOUT_MS) {
         if (rosOwnsMotion) stop();
         return;
     }
     float left, right;
-    if (!motion::twistToPwm(message.linear, message.angular, config::LINEAR_PWM_GAIN,
-                           config::ANGULAR_PWM_GAIN, left, right)) {
+    if (!motion::twistToRpm(message.linear, message.angular, config::WHEEL_DIAMETER_M,
+                           config::WHEEL_TRACK_M, config::MAX_WHEEL_RPM, left, right)) {
         stop(); Serial0.println("ERR invalid ROS Twist; stopped"); return;
     }
-    setTarget(left, right, true);
+    setSpeed(left, right, true);
     if (rosOwnsMotion) lastCommand = message.receivedMs;
 }
 void version() {

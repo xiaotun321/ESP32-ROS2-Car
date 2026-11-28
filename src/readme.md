@@ -1,3 +1,6 @@
+> 当前 r8：ROS `/cmd_vel` 已接入编码器轮速闭环（轮径 48 mm、轮距 126 mm）。
+> 下文 r4～r7 的开环 ROS 说明是历史行为；以文末 r8 说明为准。UART PWM 调试仍为开环。
+
 > r7 新增 UART 单轮 RPM 闭环调试，详见文末“第一步：编码器速度闭环”。
 > 原有 ROS `/cmd_vel` 和 `pwm` 入口仍是开环；下文旧版开环说明仅适用于这些入口。
 
@@ -349,3 +352,59 @@ g++ -std=c++11 -Wall -Wextra -Werror -Itest/motor_cal_host -Iinclude test/motor_
 版本为 `speed-r7a-usbserial-imu-cal-jazzy`，`version` 同时输出 motor_sign 和 encoder_sign。
 烧录后仍须先逐轮确认正 PWM 对应物理向前和正 RPM，再执行闭环测试。
 这些空载转速读数不代表已验证每转计数或实际车速，前馈/PI 参数仍需实车调试。
+
+## ROS 轮速闭环（r8）
+
+版本 `speed-r8-ros-closed-loop-jazzy`。采用轮径 0.048 m、轮距 0.126 m
+（两轮胎中心平面距离，非 108 mm 内侧间隙）、1040 计数/圈。
+参数集中在 `include/robot_config.h`。手动单圈测量左 1051、右 1054，
+暂不以单次对齐误差替换 1040，精度可后续多圈核对。
+
+ROS `/cmd_vel` 的 linear.x（m/s）和 angular.z（rad/s）经差速运动学变为目标 RPM：
+
+```text
+left_rpm  = (linear.x - angular.z * 0.126 / 2) * 60 / (pi * 0.048)
+right_rpm = (linear.x + angular.z * 0.126 / 2) * 60 / (pi * 0.048)
+```
+
+再由已验证的左右轮 PI 控制器调节 PWM。轮速超 ±120 RPM 时左右同比例缩小，
+保持目标曲率；PWM 仍限 ±100。零 Twist 关闭输出；500 ms 无新指令或 Agent
+断连停车，异常编码器反馈锁定故障，标定期间锁定运动。IMU 仍只发布数据，未加入转弯反馈。
+UART `speed` 测试运行时优先占用控制，直到停车/超时；UART `pwm` 和快捷键保留开环功能。
+
+### 树莓派架空测试
+
+烧录 ESP32 r8（树莓派应用不需重新编译），确认版本后，退出键盘/网页遥控。
+后台 Agent 保持运行，不要再启动第二个 Agent。UART 发送 `stream 1` 观察，
+必要时检查故障原因后 `clear` 解锁。保持驱动轮架空。
+
+```bash
+sudo systemctl stop tb6612-car-web.service
+source /opt/ros/jazzy/setup.bash
+export ROS_DOMAIN_ID=0
+# 已安装项目 DDS 配置的设备加载此文件
+export FASTDDS_DEFAULT_PROFILES_FILE=/work/app/daemon/fastdds_udp.xml
+export FASTRTPS_DEFAULT_PROFILES_FILE="$FASTDDS_DEFAULT_PROFILES_FILE"
+# 逐条执行；每条结束等待车轮停止再执行下一条
+# 前进：目标约 29.84, 29.84 RPM
+timeout -s INT 5s ros2 topic pub -r 10 /cmd_vel geometry_msgs/msg/Twist '{linear: {x: 0.075}, angular: {z: 0.0}}'
+# 后退：约 -29.84, -29.84 RPM
+timeout -s INT 5s ros2 topic pub -r 10 /cmd_vel geometry_msgs/msg/Twist '{linear: {x: -0.075}, angular: {z: 0.0}}'
+# 左转：约 -20.05, 20.05 RPM
+timeout -s INT 5s ros2 topic pub -r 10 /cmd_vel geometry_msgs/msg/Twist '{linear: {x: 0.0}, angular: {z: 0.8}}'
+# 右转：约 20.05, -20.05 RPM
+timeout -s INT 5s ros2 topic pub -r 10 /cmd_vel geometry_msgs/msg/Twist '{linear: {x: 0.0}, angular: {z: -0.8}}'
+```
+
+timeout 包含 ROS 进程启动/发现时间，不保证运动恰好 5 秒；结束返回 124 属正常超时退出。
+发布停止后由 ESP32 500 ms 指令看门狗关闭输出，车轮仍可能惯性滑行。
+验证 `owner=ros mode=speed_rpm`、目标/实际轮速、物理转向以及超时停车。
+若尚未部署 DDS XML，请先解决普通用户与 Agent 的通信，不能使用不存在的配置路径。
+架空测试通过后再做低速落地验证，此阶段不承诺精确直线、距离或转角。
+
+新增主机回归：
+
+```bash
+g++ -std=c++11 -Wall -Wextra -Werror -Itest/motor_cal_host -Iinclude test/motor_cal_host/test_ros_speed.cpp -o /tmp/test_ros_speed
+/tmp/test_ros_speed
+```

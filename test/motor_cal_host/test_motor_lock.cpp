@@ -9,10 +9,13 @@ uint32_t testNow = 100;
 int pinValues[50]{};
 bool busy = false;
 bool pendingRos = false;
+bool testConnected = true;
+double testLinear = 0.15, testAngular = 0;
+uint32_t testAge = 0;
 bool rosAgentBegin() { return true; }
-bool rosAgentConnected() { return true; }
+bool rosAgentConnected() { return testConnected; }
 bool rosAgentTakeCommand(RosCommand &c) {
-    c = RosCommand{0.15, 0, testNow};
+    c = RosCommand{testLinear, testAngular, testNow - testAge};
     const bool wasPending = pendingRos; pendingRos = false; return wasPending;
 }
 bool imuCalibrationBusy() { return busy; }
