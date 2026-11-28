@@ -4,6 +4,7 @@
 #include <string.h>
 #include "robot_config.h"
 #include "motion_math.h"
+#include "wheel_speed.h"
 #include "ros_agent.h"
 #include "imu_calibration.h"
 
@@ -38,7 +39,8 @@ void readEncoders(uint32_t (&counts)[2]) {
     for (int i = 0; i < 2; ++i) counts[i] = encoders[i].ticks;
     portEXIT_CRITICAL(&encoderMux);
 }
-enum class Mode { Stopped, Pwm };
+enum class Mode { Stopped, Pwm, Speed };
+WheelSpeed speedLoop[2];
 Mode mode = Mode::Stopped;
 float target[2] = {}, measured[2] = {};
 int output[2] = {};
@@ -63,6 +65,7 @@ void stop() {
     rosOwnsMotion = false;
     for (int i = 0; i < 2; ++i) {
         drive(i, 0); target[i] = 0; previousDirection[i] = 0;
+        speedLoop[i].reset(measured[i] * 60 / config::COUNTS_PER_REV);
     }
 }
 void trip(const char *reason) { stop(); fault = reason; Serial0.printf("FAULT %s\n", reason); }
@@ -71,15 +74,29 @@ void setTarget(float left, float right, bool fromRos = false) {
     if (fault) { Serial0.println("ERR fault latched; inspect then clear"); return; }
     motion::limitPair(left, right, config::MAX_PWM);
     if (left == 0 && right == 0) { stop(); return; }
+    if (mode == Mode::Speed) stop();
     const uint32_t now = millis();
     target[0] = left; target[1] = right;
     mode = Mode::Pwm; lastCommand = now;
     rosOwnsMotion = fromRos;
 }
+void setSpeed(float left, float right) {
+    if (imuMotionLocked || imuCalibrationBusy()) return;
+    if (fault) { Serial0.println("ERR fault latched; inspect then clear"); return; }
+    if (fabsf(left) > 120 || fabsf(right) > 120) {
+        stop(); Serial0.println("ERR speed limit +/-120 RPM"); return;
+    }
+    if (left == 0 && right == 0) { stop(); return; }
+    if (mode != Mode::Speed) stop();
+    target[0] = left; target[1] = right;
+    mode = Mode::Speed; lastCommand = millis(); rosOwnsMotion = false;
+}
+
 void readRos() {
     if (rosOwnsMotion && !rosAgentConnected()) stop();
     RosCommand message;
     if (!rosAgentTakeCommand(message)) return;
+    if (mode == Mode::Speed) return; // UART commissioning owns motion until stop/timeout.
     if (!rosAgentConnected() || millis() - message.receivedMs >= config::COMMAND_TIMEOUT_MS) {
         if (rosOwnsMotion) stop();
         return;
@@ -103,19 +120,20 @@ void status() {
                   mode == Mode::Stopped ? "none" : rosOwnsMotion ? "ros" : "serial");
     uint32_t counts[2]; readEncoders(counts);
     Serial0.printf("mode=%s fault=%s ticks=%ld,%ld tps=%.1f,%.1f target=%.1f,%.1f pwm=%d,%d",
-                  mode == Mode::Stopped ? "stop" : "pwm",
+                  mode == Mode::Stopped ? "stop" : mode == Mode::Speed ? "speed_rpm" : "pwm",
                   fault ? fault : "none", static_cast<long>(static_cast<int32_t>(counts[0])),
                   static_cast<long>(static_cast<int32_t>(counts[1])), measured[0], measured[1],
                   target[0], target[1], output[0], output[1]);
     Serial0.printf(" rpm=%.2f,%.2f", measured[0] * 60 / config::COUNTS_PER_REV,
                                  measured[1] * 60 / config::COUNTS_PER_REV);
-    Serial0.println();
+    Serial0.printf(" filtered_rpm=%.2f,%.2f\n", speedLoop[0].filtered, speedLoop[1].filtered);
 }
 void help() {
     version();
     Serial0.println("Commands (newline terminated, repeat motion commands every 100 ms):\n"
                    "w/s/a/d: forward/back/left/right at PWM 80; x or stop: stop\n"
                    "pwm LEFT RIGHT: signed duty [-180,180], open loop\n"
+                   "speed LEFT RIGHT: wheel RPM [-120,120], PI loop, PWM cap 100\n"
                    "version | status | stream 0/1 | clear | help\n"
                    "imu calibrate | imu status | imu cancel | imu clear (gyro bias)\n"
                    "500 ms command watchdog; boot is stopped; clear does not restart.");
@@ -170,6 +188,7 @@ void command(char *line) {
     float left, right;
     if (count == 3 && parseNumber(args[1], left) && parseNumber(args[2], right)) {
         if (!strcmp(name, "pwm")) { setTarget(left, right); return; }
+        if (!strcmp(name, "speed")) { setSpeed(left, right); return; }
     }
     stop(); Serial0.println("ERR invalid command; stopped");
 }
@@ -198,13 +217,24 @@ void control(uint32_t now) {
     for (int i = 0; i < 2; ++i) {
         delta[i] = static_cast<int32_t>(counts[i] - previousCounts[i]);
         previousCounts[i] = counts[i]; measured[i] = delta[i] / dt;
+        speedLoop[i].observe(measured[i] * 60 / config::COUNTS_PER_REV, dt);
     }
 
     if (mode == Mode::Stopped) return;
     if (now - lastCommand >= config::COMMAND_TIMEOUT_MS) { stop(); Serial0.println("STOP timeout"); return; }
     if (elapsed > 100) { trip("control_overrun"); return; }
     for (int i = 0; i < 2; ++i) {
-        const int value = lroundf(target[i]);
+        if (mode == Mode::Speed && target[i] * previousDirection[i] < 0) {
+            drive(i, 0); previousDirection[i] = 0;
+            speedLoop[i].reset(speedLoop[i].filtered);
+            continue;
+        }
+        const int value = mode == Mode::Speed
+            ? speedLoop[i].update(target[i], dt, delta[i], elapsed) : lroundf(target[i]);
+        if (mode == Mode::Speed && speedLoop[i].failed()) {
+            trip(speedLoop[i].wrongDirectionMs >= 200 ? "encoder_direction" : "encoder_no_feedback");
+            return;
+        }
         const int direction = (value > 0) - (value < 0);
         // One zero-output control period when reversing direction.
         if (direction && previousDirection[i] && direction != previousDirection[i]) {

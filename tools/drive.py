@@ -8,7 +8,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--port', required=True, help='e.g. COM5')
     parser.add_argument('--command', default='pwm 80 80',
-                        help='w/s/a/d/x/stop or pwm LEFT RIGHT (open loop)')
+                        help='w/s/a/d/x/stop, pwm LEFT RIGHT, or speed LEFT RIGHT (RPM)')
     parser.add_argument('--seconds', type=float, default=0.3,
                         help='motion duration, >0 and <=30 seconds (default: 0.3)')
     args = parser.parse_args()
@@ -16,9 +16,9 @@ def main():
         parser.error('--seconds must be >0 and <=30')
     tokens = args.command.split()
     valid = len(tokens) == 1 and tokens[0] in ('w', 's', 'a', 'd', 'x', 'stop')
-    if len(tokens) == 3 and tokens[0] == 'pwm':
+    if len(tokens) == 3 and tokens[0] in ('pwm', 'speed'):
         try:
-            valid = all(math.isfinite(float(v)) and abs(float(v)) <= 1e6 for v in tokens[1:])
+            valid = all(math.isfinite(float(v)) and abs(float(v)) <= (120 if tokens[0] == 'speed' else 1e6) for v in tokens[1:])
         except ValueError:
             valid = False
     if not valid:

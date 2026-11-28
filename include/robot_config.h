@@ -2,7 +2,7 @@
 namespace config {
 constexpr int IMU_SDA = 10, IMU_SCL = 11; // U7; INT/GPIO1 is unused (polling).
 constexpr unsigned IMU_POLL_MS = 5;
-constexpr const char *FIRMWARE_VERSION = "pwm-r6-usbserial-imu-cal-jazzy";
+constexpr const char *FIRMWARE_VERSION = "speed-r7-usbserial-imu-cal-jazzy";
 // Schematic U8/channel A = left, U9/channel B = right (installation convention).
 constexpr int PWM[2] = {14, 17}, IN1[2] = {15, 18}, IN2[2] = {16, 21};
 constexpr int STBY = 47;

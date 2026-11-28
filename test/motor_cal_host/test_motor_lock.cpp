@@ -44,4 +44,5 @@ int main() {
     send("imu cancel"); assert(!busy && imuMotionLocked); assertStopped();
     send("clear"); assert(!imuMotionLocked); assertStopped();
     std::cout << "Motor calibration lock tests passed: UART/ROS blocked, no automatic restart, explicit release\n";
+    return 0;
 }

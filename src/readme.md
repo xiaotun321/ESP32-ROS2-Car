@@ -1,3 +1,6 @@
+> r7 新增 UART 单轮 RPM 闭环调试，详见文末“第一步：编码器速度闭环”。
+> 原有 ROS `/cmd_vel` 和 `pwm` 入口仍是开环；下文旧版开环说明仅适用于这些入口。
+
 # ESP32-S3 双轮 PWM 开环小车
 
 硬件为 ESP32-S3、TB6612FNG、两台 MG310 电机和前方万向支撑轮。沿用原理图引脚；MPU6050 仅发布原始测量，不使用 PID 或自平衡。支持 ROS 2 Jazzy 通过 USB 串口 micro-ROS 下发运动指令，以及本地串口 PWM 调试。电机保持开环，编码器仅显示计数和实测转速，不调整输出，也不因编码器无信号而停止。
@@ -285,3 +288,56 @@ g++ -std=c++11 -Wall -Wextra -Werror -Itest/imu_host -Iinclude src/imu_calibrati
 g++ -std=c++11 -Wall -Wextra -Werror -Itest/motor_cal_host -Iinclude test/motor_cal_host/test_motor_lock.cpp -o /tmp/test_motor_lock
 /tmp/test_motor_lock
 ```
+
+## 第一步：编码器速度闭环（r7）
+
+固件版本 `speed-r7-usbserial-imu-cal-jazzy`。本阶段增加 UART 命令
+`speed LEFT RIGHT`，单位为轮子输出轴 RPM，正值对应车体向前。
+左右轮各有一个 PI 调节器（20 ms 控制、60 ms 反馈低通、100 RPM/s 目标斜坡），
+前馈 0.7 PWM/RPM、P=0.6 PWM/RPM、I=0.8 PWM/(RPM·s)，包含积分抗饱和。
+参数位于 `include/wheel_speed.h`，是初始调试值，需要实车调整。
+暂限 ±120 RPM、PWM ±100；零速目标关闭对应轮输出，不做主动反向制动。
+
+现有 `pwm`、w/s/a/d 和 ROS 控制仍采用原开环方式；本阶段不猜测轮距，
+暂不把 `/cmd_vel` 映射到轮速，也不接入 IMU 转弯反馈或里程计。
+速度模式运行时丢弃 ROS 运动指令，停止/超时后恢复原命令处理，所以试车前须退出遥控发布者。
+
+### 实车验证顺序
+
+1. 烧录新 ESP32 固件。架空驱动轮、退出键盘和网页遥控，Agent 可以保留。
+2. 先用原 PWM 命令分别验证左右轮：正 PWM 应使对应轮向车体前进方向转动，
+   同时该轮 `rpm` 应为正。若方向正确但 RPM 为负，修改该轮 `ENCODER_SIGN`，
+   不要为修正编码器符号改 `MOTOR_SIGN`。左右输出轴每转 1040 计数也需实测核对。
+3. 两轮都核对后，再分别试 `speed 30 0`、`speed 0 30`，最后 `speed 30 30`。
+
+命令必须每 100 ms 重发；手动只发一次会在 500 ms 后停车。
+关闭 UART 串口监视器后，可使用现有工具自动重发、输出状态并在结束时停车：
+
+```bash
+# 在 ESP32 工程目录；COM5 替换为 UART 调试口，不是 Agent 的原生 USB 口
+python tools/drive.py --port COM5 --command "pwm 80 0" --seconds 0.3
+python tools/drive.py --port COM5 --command "pwm 0 80" --seconds 0.3
+# 完成方向检查后，逐条执行以下命令
+python tools/drive.py --port COM5 --command "speed 30 0" --seconds 3
+python tools/drive.py --port COM5 --command "speed 0 30" --seconds 3
+python tools/drive.py --port COM5 --command "speed 30 30" --seconds 3
+```
+
+状态中 `mode=speed_rpm`，`target` 是目标 RPM，`rpm` 为当周期原始转速，
+`filtered_rpm` 为用于控制的滤波转速，`pwm` 为实际调节输出。
+先观察稳态 `filtered_rpm` 是否接近目标、有无明显振荡，再决定参数调整。
+20 ms 窗口会使原始 RPM 有计数量化波动，不能凭一帧判定稳速精度。
+
+PWM 幅度至少 25 时连续 800 ms 无编码器计数，会锁定 `encoder_no_feedback`；
+斜坡目标幅度至少 10 RPM 时连续 200 ms 反向反馈，会锁定 `encoder_direction`。
+故障时两轮停止，排查接线/符号/卡滞后手动 `clear`。这是反馈异常保护，不是电流或过载检测。
+反转保留零输出间隔，退出/切换模式清除积分；IMU 标定仍优先停车锁定。
+
+主机测试（不会驱动硬件）：
+
+```bash
+g++ -std=c++11 -Wall -Wextra -Werror -Itest/motor_cal_host -Iinclude test/motor_cal_host/test_speed.cpp -o /tmp/test_speed
+/tmp/test_speed
+```
+
+通过本阶段实车验证后，下一步测量左右轮中心距，再接入 ROS 差速运动学及 IMU 转弯反馈。
